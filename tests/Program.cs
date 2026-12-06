@@ -1,0 +1,43 @@
+using Mono.Cecil;
+using Mono.Cecil.Cil;
+
+string game = args.Length > 0 ? args[0] : throw new ArgumentException("Pass the Fart Together Demo game folder.");
+using var assembly = AssemblyDefinition.ReadAssembly(Path.Combine(game, "Fart Together_Data", "Managed", "Assembly-CSharp.dll"));
+TypeDefinition Type(string name) => assembly.MainModule.Types.Single(t => t.FullName == name);
+MethodDefinition Method(string type, string name) => Type(type).Methods.Single(m => m.Name == name);
+void Require(bool condition, string message) { if (!condition) throw new Exception(message); Console.WriteLine("PASS " + message); }
+var physics = "PuffPirates.Boats.BoatPhysicsController";
+var boat = "PuffPirates.Boats.NetworkBoat";
+var gas = "PuffPirates.Players.PirateGas";
+var tick = Method(physics, "TimeManager_OnTick");
+var calls = tick.Body.Instructions.Where(i => i.Operand is MethodReference m && m.Name == "AddForceAtPosition").ToArray();
+Require(calls.Length == 2, "exactly two boat thrust calls in current game");
+Require(calls.All(i => ((MethodReference)i.Operand).Parameters.Count == 3), "thrust signature Vector3/Vector3/ForceMode");
+Require(tick.Body.Instructions.Take(12).Any(i => i.Operand is MethodReference m && m.Name == "get_IsServerInitialized"), "original simulation is server-gated");
+Require(Method(physics, "SoftClampSpeed").Parameters.Single().Name == "maxSpeed", "speed patch argument resolves");
+Require(Method(gas, "GasRampFactor").Parameters[0].Name == "rampSeconds", "gas ramp patch argument resolves");
+Require(Method(gas, "ConsumeGas").Parameters.Single().ParameterType.FullName == "System.Single", "fuel patch resolves");
+Require(Method(boat, "RespawnAt").Parameters[3].Name == "cause", "shield death-cause argument resolves");
+Require(Method(boat, "ApplyRotationLocks").Parameters.Single().Name == "race", "rotation patch argument resolves");
+Require(Type(boat).Fields.Single(f => f.Name == "_baseConstraints").FieldType.Name == "RigidbodyConstraints", "Harmony private field injection resolves");
+Require(Method("PuffPirates.Players.PiratePlayer", "BuildOwnerInput").ReturnType.FullName == "PuffPirates.Networking.PirateInput", "menu input interception resolves");
+foreach (string field in new[] { "_svGasEnergy", "_svGasDepleted", "_svRegenDelayTimer" })
+    Require(Type(gas).Fields.Single(f => f.Name == field).IsPublic, "server fuel sync field " + field);
+using var plugin = AssemblyDefinition.ReadAssembly(Path.GetFullPath("src/bin/Release/net472/FartCaptain.dll"));
+Require(!plugin.MainModule.AssemblyReferences.Any(a => a.Name.Contains("Cecil")), "shipped plugin has no inspection dependency");
+var pluginType = plugin.MainModule.Types.Single(t => t.Name == "Plugin");
+Require(pluginType.Methods.Single(m => m.Name == "get_Host").Body.Instructions.Any(i => i.Operand is MethodReference m && m.Name == "get_IsHostStarted"), "host authority survives RaceState scene replacement");
+Require(!pluginType.Methods.Single(m => m.Name == "get_Host").Body.Instructions.Any(i => i.Operand is MethodReference m && m.DeclaringType.Name == "RaceState"), "host detection does not use transient RaceState object");
+Require(Method("PuffPirates.CameraRig.BoatCameraRig", "ApplyCursorLock").Parameters.Single().Name == "locked", "cursor lock patch resolves");
+Require(Method("PuffPirates.CameraRig.BoatCameraRig", "ReadCameraInput").Parameters.Count == 0, "camera input interception resolves");
+Require(Method("PuffPirates.Systems.PlayerInputSystem", "get_InputBlocked").ReturnType.FullName == "System.Boolean", "menu gameplay input block resolves");
+Require(Method("PuffPirates.Systems.PlayerInputSystem", "RefreshCursorVisibility").Parameters.Count == 0, "cursor visibility patch resolves");
+var thrust = pluginType.Methods.Single(m => m.Name == "Thrust");
+var boost = pluginType.Methods.Single(m => m.Name == "ApplyBoost");
+Require(thrust.Body.Instructions.Count(i => i.Operand is MethodReference m && m.Name == "AddForceAtPosition") == 1 && boost.Body.Instructions.Count(i => i.Operand is MethodReference m && m.Name == "AddForce") == 1, "boost preserves vanilla torque and applies extra at COM");
+Require(FartCaptain.FlightMath.ExtraThrust(235, 1, 60, false) == 0, "vanilla multiplier adds no force");
+Require(FartCaptain.FlightMath.ExtraThrust(235, 5, 60, false) == 940, "5x sustained thrust adds the expected force");
+Require(FartCaptain.FlightMath.ExtraThrust(900, 20, 60, true) == 480, "boosted tap capped to 8 m/s extra delta-v");
+Require(FartCaptain.FlightMath.ExtraThrust(6000, 20, 60, false) == 1500, "sustained boost capped to 25 m/s squared");
+Require(FartCaptain.FlightMath.ExtraThrust(float.NaN, 5, 60, false) == 0 && FartCaptain.FlightMath.ExtraThrust(235, float.PositiveInfinity, 60, false) == 0, "non-finite force settings rejected");
+Console.WriteLine("Static compatibility checks passed. Runtime evidence is recorded separately in tests/results.");
